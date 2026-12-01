@@ -252,6 +252,17 @@ async function loadProducts() {
 
     allProducts = data || [];
 
+    // Lab 10 fix: product table stores category_id, so look up the category name
+    const { data: cats } = await supabaseClient
+        .from("category")
+        .select("*");
+
+    const catNames = {};
+    (cats || []).forEach(c => { catNames[c.category_id] = c.category_name; });
+    allProducts.forEach(p => { p.category = catNames[p.category_id] || p.category || ""; });
+
+    buildCategoryButtons(cats || []);
+
     updateProductView();
 }
 
@@ -268,17 +279,21 @@ if (searchBox) {
     });
 }
 
-// Category Filter
-document.querySelectorAll(".category-btn").forEach(btn => {
+// Category Filter (buttons are built from the category table)
+function buildCategoryButtons(cats) {
+    const box = document.getElementById("category-buttons");
+    if (!box) return;
 
-    btn.addEventListener("click", () => {
+    box.innerHTML = '<button class="category-btn" data-category="All">All</button>' +
+        cats.map(c => `<button class="category-btn" data-category="${c.category_name}">${c.category_name}</button>`).join("");
 
-        currentCategory = btn.dataset.category;
-
-        updateProductView();
+    box.querySelectorAll(".category-btn").forEach(btn => {
+        btn.addEventListener("click", () => {
+            currentCategory = btn.dataset.category;
+            updateProductView();
+        });
     });
-
-});
+}
 
 // Price Sorting
 const sortSelect = document.getElementById("sort-select");
@@ -513,7 +528,7 @@ if (checkoutButton) {
             return;
         }
 
-        alert("You can proceed with your order!");
+        window.location.href = "checkout.html";
 
     });
 }
@@ -577,5 +592,196 @@ async function requireLogin() {
 
     return user;
 }
- 
 
+
+// ==============================
+// LAB 9: SMART PRODUCT SEARCH
+// ==============================
+
+function scoreProduct(product, queryWords) {
+    const text = `${product.name} ${product.description || ""} ${product.category || ""}`.toLowerCase();
+    let score = 0;
+    queryWords.forEach(word => {
+        if (text.includes(word)) score += 1;
+    });
+    return score;
+}
+
+function extractMaxPrice(query) {
+    const match = query.match(/under\s+(\d+)|below\s+(\d+)/i);
+    if (!match) return null;
+    return Number(match[1] || match[2]);
+}
+
+function smartSearch(query, products) {
+    const maxPrice = extractMaxPrice(query);
+    let candidates = maxPrice !== null ? products.filter(p => Number(p.price) <= maxPrice) : products;
+
+    // remove "under 500" so those words are not scored as keywords
+    const keywordPart = query.replace(/(under|below)\s+\d+/gi, " ");
+    const queryWords = keywordPart.toLowerCase().split(/\s+/).filter(w => w.length > 2);
+
+    if (queryWords.length === 0) {
+        return maxPrice !== null
+            ? candidates.slice().sort((a, b) => a.price - b.price).slice(0, 5)
+            : [];
+    }
+
+    return candidates
+        .map(p => ({ product: p, score: scoreProduct(p, queryWords) }))
+        .filter(r => r.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 5)
+        .map(r => r.product);
+}
+
+const smartBox = document.getElementById("smart-search");
+
+if (smartBox) {
+    smartBox.addEventListener("input", e => {
+        const query = e.target.value;
+        const resultsDiv = document.getElementById("smart-results");
+
+        if (query.length < 3) { resultsDiv.innerHTML = ""; return; }
+
+        // allProducts is already loaded from Supabase by loadProducts()
+        const matches = smartSearch(query, allProducts);
+
+        resultsDiv.innerHTML = matches.length
+            ? matches.map(p => `<p>${p.name} — AED ${p.price} <a href="product-detail.html?id=${p.product_id}">View</a></p>`).join("")
+            : "<p>No matches. Try different words.</p>";
+    });
+}
+
+
+// ==============================
+// LAB 10: CHECKOUT + ORDER CONFIRMATION
+// ==============================
+
+function escapeHTML(text) {
+    return String(text ?? "").replace(/[&<>"']/g, c => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    }[c]));
+}
+
+async function renderCheckout() {
+    const summary = document.getElementById("checkout-summary");
+    if (!summary) return;
+
+    const user = await requireLogin();
+    if (!user) return;
+
+    const cart = getCart();
+
+    if (cart.length === 0) {
+        summary.innerHTML = '<p>Your cart is empty. <a href="products.html">Go shopping</a></p>';
+        document.getElementById("place-order-btn").style.display = "none";
+        return;
+    }
+
+    let total = 0;
+    summary.innerHTML = cart.map(item => {
+        const line = item.price * item.quantity;
+        total += line;
+        return `<p>${escapeHTML(item.name)} × ${item.quantity} = AED ${line.toFixed(2)}</p>`;
+    }).join("") + `<h3>Total: AED ${total.toFixed(2)}</h3>`;
+
+    const nameInput = document.getElementById("customer-name");
+    if (nameInput && !nameInput.value) nameInput.value = user.email.split("@")[0];
+}
+
+async function placeOrder() {
+    const btn = document.getElementById("place-order-btn");
+    const msg = document.getElementById("checkout-message");
+
+    const user = await requireLogin();
+    if (!user) return;
+
+    const cart = getCart();
+    const name = document.getElementById("customer-name").value.trim();
+
+    // Input validation
+    if (cart.length === 0) { msg.textContent = "Your cart is empty."; return; }
+    if (name.length < 2 || name.length > 60) { msg.textContent = "Please enter a name between 2 and 60 characters."; return; }
+    if (cart.some(i => !Number.isInteger(i.quantity) || i.quantity < 1 || i.quantity > 20)) {
+        msg.textContent = "Each quantity must be a whole number from 1 to 20.";
+        return;
+    }
+
+    btn.disabled = true;
+    msg.textContent = "Placing your order...";
+
+    try {
+        // 1. Re-read current prices from Supabase (do not trust prices saved in the browser)
+        const ids = cart.map(i => i.product_id);
+        const { data: dbProducts, error: pErr } = await supabaseClient
+            .from("product")
+            .select("product_id, price, stock")
+            .in("product_id", ids);
+        if (pErr) throw pErr;
+
+        const priceOf = {};
+        dbProducts.forEach(p => { priceOf[p.product_id] = Number(p.price); });
+
+        const items = cart.map(i => ({
+            product_id: i.product_id,
+            quantity: i.quantity,
+            price: priceOf[i.product_id]
+        }));
+        if (items.some(i => i.price === undefined)) throw new Error("A product in your cart no longer exists.");
+
+        const total = items.reduce((sum, i) => sum + i.price * i.quantity, 0);
+
+        // 2. Find or create the customer row for this logged-in email
+        let { data: customer, error: cErr } = await supabaseClient
+            .from("customer")
+            .select("customer_id")
+            .eq("email", user.email)
+            .maybeSingle();
+        if (cErr) throw cErr;
+
+        if (!customer) {
+            const res = await supabaseClient
+                .from("customer")
+                .insert({ name: name, email: user.email })
+                .select("customer_id")
+                .single();
+            if (res.error) throw res.error;
+            customer = res.data;
+        }
+
+        // 3. Create the order
+        const { data: order, error: oErr } = await supabaseClient
+            .from("orderr")
+            .insert({ customer_id: customer.customer_id, total: total, status: "Pending" })
+            .select("order_id")
+            .single();
+        if (oErr) throw oErr;
+
+        // 4. Add the order items
+        const { error: iErr } = await supabaseClient
+            .from("order_item")
+            .insert(items.map(i => ({ ...i, order_id: order.order_id })));
+        if (iErr) throw iErr;
+
+        // 5. Confirmation
+        saveCart([]);
+        document.getElementById("checkout-form").style.display = "none";
+        document.getElementById("confirmation").innerHTML = `
+            <h2>Thank you, ${escapeHTML(name)}!</h2>
+            <p>Your order <strong>#${order.order_id}</strong> has been placed.</p>
+            <p>Total paid: AED ${total.toFixed(2)}</p>
+            <p>Status: Pending</p>
+            <a href="products.html">Continue shopping</a>
+        `;
+    } catch (err) {
+        console.error("Checkout error:", err);
+        msg.textContent = "Could not place order: " + err.message;
+        btn.disabled = false;
+    }
+}
+
+if (document.getElementById("checkout-summary")) {
+    renderCheckout();
+    document.getElementById("place-order-btn").addEventListener("click", placeOrder);
+}
