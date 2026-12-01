@@ -285,7 +285,8 @@ function buildCategoryButtons(cats) {
     if (!box) return;
 
     box.innerHTML = '<button class="category-btn" data-category="All">All</button>' +
-        cats.map(c => `<button class="category-btn" data-category="${c.category_name}">${c.category_name}</button>`).join("");
+        [...new Set(cats.map(c => c.category_name))]   // unique names only
+            .map(name => `<button class="category-btn" data-category="${name}">${name}</button>`).join("");
 
     box.querySelectorAll(".category-btn").forEach(btn => {
         btn.addEventListener("click", () => {
